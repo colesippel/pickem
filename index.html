@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
 <meta charset="UTF-8">
-<meta name="app-version" content="20261120-083250">
+<meta name="app-version" content="20261120-085733">
 <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0">
 <title>Sip & Linds Pick'em</title>
 <link rel="preconnect" href="https://fonts.googleapis.com">
@@ -97,6 +97,13 @@
   .bteam.picked.ok{border-color:var(--win);outline-color:var(--win);background:rgba(46,139,87,0.18);}
   .bteam.picked.miss{border-color:#c0392b;outline-color:#c0392b;opacity:0.7;}
   .bteam.disabled{cursor:default;}
+
+  .bgamecard{border:1px solid var(--border);border-left:4px solid var(--accent);border-radius:6px;background:var(--surface2);padding:8px 8px 10px 8px;margin-bottom:10px;}
+  .bgamecard.bye{border-left-color:var(--gold);opacity:0.85;}
+  .bwhen{font-family:var(--f-condensed);font-size:11px;font-weight:600;letter-spacing:0.05em;text-transform:uppercase;color:var(--text-dim);margin:0 0 7px 2px;}
+  .bgamecard .bgame{grid-template-columns:1fr auto 1fr;align-items:center;margin-bottom:0;}
+  .bvs{font-family:var(--f-condensed);font-size:11px;font-weight:700;letter-spacing:0.08em;color:var(--text-dim);}
+  .bteam.byeteam{cursor:default;border-color:var(--gold);}
 
   .lockrow{
     display:flex;align-items:center;justify-content:space-between;
@@ -1293,16 +1300,33 @@ function renderBracket(main){
       + '<span class="bname">'+esc(t.team)+'</span></button>';
   };
 
+  const gameCard = g=>{
+    let when = 'Date & time TBD';
+    const real = (state.games[BRACKET_ROUNDS[g.round].week] || []).find(x=> g.a && g.b && ((x.home === g.a.team && x.away === g.b.team) || (x.home === g.b.team && x.away === g.a.team)));
+    if(real && real.kickoff){
+      const d = new Date(real.kickoff);
+      when = d.toLocaleString('en-US', {weekday:'short', month:'short', day:'numeric', hour:'numeric', minute:'2-digit'});
+    }
+    return '<div class="bgamecard"><div class="bwhen">'+esc(when)+'</div><div class="bgame">'+side(g, g.a)+'<div class="bvs">VS</div>'+side(g, g.b)+'</div></div>';
+  };
+  const byeCard = t=>{
+    const logo = teamLogoUrl(t.team);
+    return '<div class="bgamecard bye"><div class="bwhen">First-round bye</div><div class="bgame"><div class="bteam byeteam">'
+      + (logo ? '<img src="'+logo+'" alt="">' : '')
+      + '<span class="bseed">'+t.seed+'</span><span class="bname">'+esc(t.team)+'</span></div><div class="bvs">VS</div><div class="bteam tbd">BYE</div></div></div>';
+  };
+
   BRACKET_ROUNDS.forEach((rd, r)=>{
     html += '<div class="bround"><div class="rndhead"><span class="rndname">'+rd.name+'</span><span class="rndpts">'+rd.pts+' pt'+(rd.pts === 1 ? '' : 's')+(r < 3 ? ' each' : '')+'</span></div>';
     if(r < 3){
       ['afc','nfc'].forEach(cf=>{
         const list = r === 0 ? b[cf].wc : (r === 1 ? b[cf].div : [b[cf].cc]);
         html += '<div class="confhead">'+cf.toUpperCase()+'</div>';
-        list.forEach(g=>{ html += '<div class="bgame">'+side(g, g.a)+side(g, g.b)+'</div>'; });
+        if(r === 0) html += byeCard({seed:1, team:state.seeds[cf][0]});
+        list.forEach(g=>{ html += gameCard(g); });
       });
     } else {
-      html += '<div class="bgame">'+side(b.sb, b.sb.a)+side(b.sb, b.sb.b)+'</div>';
+      html += gameCard(b.sb);
     }
     html += '</div>';
   });
