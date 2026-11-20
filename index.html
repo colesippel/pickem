@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
 <meta charset="UTF-8">
-<meta name="app-version" content="20261105-212550">
+<meta name="app-version" content="20261120-083250">
 <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0">
 <title>Sip & Linds Pick'em</title>
 <link rel="preconnect" href="https://fonts.googleapis.com">
@@ -77,6 +77,26 @@
     clip-path:polygon(8px 0, 100% 0, calc(100% - 8px) 100%, 0 100%);
   }
   .weekchip.active{background:var(--accent);color:#fff;border-color:var(--accent);}
+
+  .bracketchip{border-color:var(--gold);color:var(--gold);}
+  .bracketchip.active{background:var(--accent);color:#fff;border-color:var(--accent);}
+  .bnote{font-size:12px;color:var(--text-dim);line-height:1.5;margin:0 0 14px 0;}
+  .bnote.warn{color:var(--gold);}
+  .bround{margin:0 0 22px 0;}
+  .rndhead{display:flex;justify-content:space-between;align-items:baseline;border-bottom:2px solid var(--accent);padding-bottom:6px;margin-bottom:10px;}
+  .rndname{font-family:var(--f-condensed);font-size:18px;font-weight:700;letter-spacing:0.04em;text-transform:uppercase;color:var(--text);}
+  .rndpts{font-family:var(--f-condensed);font-size:12px;font-weight:600;letter-spacing:0.04em;text-transform:uppercase;color:var(--gold);}
+  .confhead{font-family:var(--f-condensed);font-size:12px;font-weight:600;letter-spacing:0.08em;color:var(--text-dim);margin:10px 0 6px 0;}
+  .bgame{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-bottom:8px;}
+  .bteam{display:flex;align-items:center;gap:7px;min-width:0;padding:10px 8px;border:1px solid var(--border);border-radius:6px;background:var(--surface);color:var(--text);font-family:var(--f-condensed);font-size:15px;font-weight:600;cursor:pointer;text-align:left;}
+  .bteam img{width:26px;height:26px;object-fit:contain;flex:0 0 auto;}
+  .bteam .bseed{font-size:11px;color:var(--text-dim);flex:0 0 auto;min-width:14px;}
+  .bteam .bname{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}
+  .bteam.tbd{color:var(--text-dim);font-weight:500;cursor:default;justify-content:center;border-style:dashed;}
+  .bteam.picked{border-color:var(--accent);background:rgba(255,255,255,0.06);outline:2px solid var(--accent);outline-offset:-2px;}
+  .bteam.picked.ok{border-color:var(--win);outline-color:var(--win);background:rgba(46,139,87,0.18);}
+  .bteam.picked.miss{border-color:#c0392b;outline-color:#c0392b;opacity:0.7;}
+  .bteam.disabled{cursor:default;}
 
   .lockrow{
     display:flex;align-items:center;justify-content:space-between;
@@ -312,6 +332,13 @@ const state = {
   weekRowKey: null,
   weekRowScroll: null,
   loaded: false,
+  bracketOpen: false,
+  bracketLoaded: false,
+  bracketLoading: false,
+  bracketPicks: {},
+  bracketMeta: {},
+  seeds: null,
+  seedsFetchedAt: 0,
 };
 
 const DEFAULT_PLAYERS = ['Cole','Derek','Nate','Travis','Jared','Ryan','Joe','Ty']
@@ -544,6 +571,8 @@ function toPath(key){
   let m;
   if(key === 'players') return 'players';
   if(key === 'weeks') return 'weeks';
+  if(key === 'bracket' || key === 'bracketMeta' || key === 'bracketSeeds') return key;
+  { const bm = key.match(/^bracket-([^-]+)-(.+)$/); if(bm) return 'bracket/'+bm[1]+'/'+bm[2]; }
   if(m = key.match(/^games-week-(\d+)$/)) return 'games/week'+m[1];
   // Single field within one player's picks for a week (e.g. one game's pick, or their
   // lock flag) -- checked before the whole-player pattern below so a write here only
@@ -707,10 +736,10 @@ async function syncWeekFromEspn(week){
 // Pulls the actual matchups for a postseason round (teams + kickoff time) from ESPN,
 // once that round's bracket has been set. Returns false with a banner message if
 // ESPN doesn't have anything yet (e.g. the previous round hasn't finished).
-async function pullPlayoffMatchups(week){
+async function pullPlayoffMatchups(week, silent){
   const data = await fetchEspnScoreboard(week);
   if(!data || !data.events || data.events.length===0){
-    flashBanner('No matchups from ESPN yet — check back once the bracket is set', true);
+    if(!silent) flashBanner('No matchups from ESPN yet — check back once the bracket is set', true);
     return false;
   }
   const games = data.events.map((ev, i)=>{
@@ -728,7 +757,7 @@ async function pullPlayoffMatchups(week){
   });
   state.games[week] = games;
   await storageSet('games-week-'+week, games);
-  flashBanner(games.length+' matchup'+(games.length===1?'':'s')+' pulled in', false);
+  if(!silent) flashBanner(games.length+' matchup'+(games.length===1?'':'s')+' pulled in', false);
   return true;
 }
 
@@ -749,7 +778,13 @@ async function syncStaleAndActiveWeeks(){
     const changed = await syncWeekFromEspn(w);
     if(changed) anyChanged = true;
   }
-  if(anyChanged) render();
+  try{ if(await autoPullPlayoffWeeks()) anyChanged = true; }catch(e){}
+  try{
+    if(state.bracketOpen && state.bracketLoaded && Date.now() - state.seedsFetchedAt > 30*60*1000){
+      if(await syncSeeds()) anyChanged = true;
+    }
+  }catch(e){}
+  if(anyChanged && state.tab !== 'admin') render();
   return anyChanged;
 }
 
@@ -911,11 +946,427 @@ function computeStandings(onlyWeek){
   return totals;
 }
 
+// ======================================================================================
+// Playoff bracket (March-Madness style). Separate contest from the weekly record.
+// Rounds: Wild Card 1 pt, Divisional 2, Conference Championships 4, Super Bowl 8 (max 30).
+// ======================================================================================
+const BRACKET_ROUNDS = [
+  {name:'Wild Card', pts:1, week:19},
+  {name:'Divisional', pts:2, week:20},
+  {name:'Conference Championships', pts:4, week:21},
+  {name:'Super Bowl', pts:8, week:22},
+];
+const BRACKET_TOTAL = 13;      // 6 + 4 + 2 + 1 picks
+const BRACKET_MAX_POINTS = 30; // 6*1 + 4*2 + 2*4 + 1*8
+
+function regularSeasonOver(){
+  const g = state.games[18] || [];
+  if(!g.length) return false;
+  const lastKick = Math.max(...g.map(x=>new Date(x.kickoff).getTime()));
+  return g.every(x=>x.winner) || Date.now() > lastKick + 8*3600*1000;
+}
+
+function normalizeSeeds(raw){
+  if(!raw || typeof raw !== 'object') return null;
+  const arr = v => Array.isArray(v) ? v.filter(Boolean)
+    : (v && typeof v === 'object' ? Object.keys(v).sort((a,b)=>a-b).map(k=>v[k]).filter(Boolean) : []);
+  const afc = arr(raw.afc), nfc = arr(raw.nfc);
+  if(afc.length !== 7 || nfc.length !== 7) return null;
+  return {afc, nfc, frozen:!!raw.frozen, approx:!!raw.approx, manual:!!raw.manual, updated: raw.updated || 0};
+}
+
+async function fetchEspnStandings(){
+  const target = 'https://site.api.espn.com/apis/v2/sports/football/nfl/standings';
+  try{ const r = await fetch(target); if(r.ok) return await r.json(); }catch(e){}
+  try{
+    const r2 = await fetch('https://api.allorigins.win/raw?url='+encodeURIComponent(target));
+    if(r2.ok) return await r2.json();
+  }catch(e){}
+  return null;
+}
+
+// Reads ESPN's standings and returns the top 7 teams per conference in seed order.
+// Uses ESPN's own "playoffSeed" stat when it's there (handles division winners and
+// tiebreakers); if it isn't, falls back to ordering by record and flags it as approximate.
+function parseEspnSeeds(data){
+  const buckets = {afc:new Map(), nfc:new Map()};
+  const walk = (node, conf)=>{
+    if(!node || typeof node !== 'object') return;
+    const label = [node.name, node.abbreviation, node.shortName, node.displayName].filter(Boolean).join(' ').toLowerCase();
+    let c = conf;
+    if(/\bafc\b|american football/.test(label)) c = 'afc';
+    else if(/\bnfc\b|national football/.test(label)) c = 'nfc';
+    const entries = node.standings && node.standings.entries;
+    if(c && Array.isArray(entries)){
+      entries.forEach(e=>{
+        const t = e.team || {};
+        const name = t.shortDisplayName || ((t.displayName || '').split(' ').slice(-1)[0]);
+        if(!name) return;
+        const st = {};
+        (e.stats || []).forEach(s=>{ if(s && s.name) st[s.name] = s.value; });
+        const prev = buckets[c].get(name) || {};
+        buckets[c].set(name, {
+          seed: st.playoffSeed != null ? Number(st.playoffSeed) : prev.seed,
+          wins: st.wins != null ? Number(st.wins) : prev.wins,
+          losses: st.losses != null ? Number(st.losses) : prev.losses,
+          ties: st.ties != null ? Number(st.ties) : prev.ties,
+          pct: st.winPercent != null ? Number(st.winPercent) : prev.pct,
+        });
+      });
+    }
+    (node.children || []).forEach(ch=>walk(ch, c));
+  };
+  walk(data, null);
+
+  const out = {};
+  let approx = false;
+  for(const c of ['afc','nfc']){
+    const teams = Array.from(buckets[c].entries()).map(([name, v])=>Object.assign({name}, v));
+    if(teams.length < 7) return null;
+    const seeded = teams.filter(t=> typeof t.seed === 'number' && t.seed > 0);
+    let ordered;
+    if(seeded.length >= 7){
+      ordered = seeded.sort((a,b)=>a.seed-b.seed);
+    } else {
+      approx = true;
+      const pct = t => t.pct != null ? t.pct : ((t.wins||0) + 0.5*(t.ties||0)) / Math.max(1, (t.wins||0)+(t.losses||0)+(t.ties||0));
+      ordered = teams.slice().sort((a,b)=> pct(b)-pct(a) || (b.wins||0)-(a.wins||0) || a.name.localeCompare(b.name));
+    }
+    out[c] = ordered.slice(0,7).map(t=>t.name);
+  }
+  out.approx = approx;
+  return out;
+}
+
+// Loads the seeds we last saved (shared by everyone), then refreshes them from ESPN
+// unless they're frozen (final, or set by hand). Returns true if the seeds changed.
+async function syncSeeds(force){
+  state.seedsFetchedAt = Date.now();
+  const stored = normalizeSeeds(await storageGet('bracketSeeds'));
+  if(stored && stored.frozen && !force){
+    const changed = JSON.stringify(state.seeds) !== JSON.stringify(stored);
+    state.seeds = stored;
+    return changed;
+  }
+  const data = await fetchEspnStandings();
+  const parsed = data ? parseEspnSeeds(data) : null;
+  if(parsed){
+    const next = {afc:parsed.afc, nfc:parsed.nfc, approx:parsed.approx, frozen:regularSeasonOver(), manual:false, updated:Date.now()};
+    const sig = s => JSON.stringify([s && s.afc, s && s.nfc, s && s.frozen, s && s.approx, s && s.manual]);
+    if(sig(stored) !== sig(next)) await storageSet('bracketSeeds', next);
+    const changed = sig(state.seeds) !== sig(next);
+    state.seeds = next;
+    return changed;
+  }
+  if(stored){
+    const changed = JSON.stringify(state.seeds) !== JSON.stringify(stored);
+    state.seeds = stored;
+    return changed;
+  }
+  return false;
+}
+
+function bracketLockTime(){
+  const g = state.games[19] || [];
+  if(!g.length) return null;
+  return Math.min(...g.map(x=>new Date(x.kickoff).getTime()));
+}
+function bracketLocked(){
+  if(state.bracketMeta && state.bracketMeta.locked === true) return true;
+  const t = bracketLockTime();
+  return t != null && Date.now() >= t;
+}
+function bracketPlayerLocked(pid){
+  const r = state.bracketPicks[pid];
+  return !(r && r._locked === false);   // default: locked until the person flips it open
+}
+
+// Builds one person's bracket from the seeds and their picks. A pick only counts if the
+// team is actually in that matchup *given their earlier picks*, so when the seeds move a
+// pick that no longer fits simply stops counting (no stale or impossible brackets).
+function buildBracket(seeds, picks){
+  const pickOf = (slot, a, b)=>{
+    const p = picks[slot];
+    if(!p || !a || !b) return null;
+    return p === a.team ? a : (p === b.team ? b : null);
+  };
+  const out = {};
+  ['afc','nfc'].forEach(cf=>{
+    const s = seeds[cf];
+    const T = n => ({seed:n, team:s[n-1], conf:cf});
+    const wc = [[2,7],[3,6],[4,5]].map((p,i)=>{
+      const slot = cf+'-wc'+(i+1), a = T(p[0]), b = T(p[1]);
+      return {slot, round:0, conf:cf, a, b, winner:pickOf(slot,a,b)};
+    });
+    const div = [1,2].map(i=>({slot:cf+'-div'+i, round:1, conf:cf, a:null, b:null, winner:null}));
+    if(wc.every(g=>g.winner)){
+      // NFL reseeding: the 1 seed plays the lowest remaining seed, the other two meet.
+      const rem = [T(1)].concat(wc.map(g=>g.winner)).sort((x,y)=>x.seed-y.seed);
+      div[0].a = rem[0]; div[0].b = rem[3];
+      div[1].a = rem[1]; div[1].b = rem[2];
+      div.forEach(g=>{ g.winner = pickOf(g.slot, g.a, g.b); });
+    }
+    const cc = {slot:cf+'-cc', round:2, conf:cf, a:div[0].winner, b:div[1].winner, winner:null};
+    cc.winner = pickOf(cc.slot, cc.a, cc.b);
+    out[cf] = {wc, div, cc};
+  });
+  const sb = {slot:'sb', round:3, conf:null, a:out.afc.cc.winner, b:out.nfc.cc.winner, winner:null};
+  sb.winner = pickOf(sb.slot, sb.a, sb.b);
+  out.sb = sb;
+  return out;
+}
+function bracketGames(b){
+  return [].concat(b.afc.wc, b.nfc.wc, b.afc.div, b.nfc.div, [b.afc.cc, b.nfc.cc, b.sb]);
+}
+
+// What actually happened, from the real playoff games (weeks 19-22) already in the app.
+function bracketResults(){
+  return BRACKET_ROUNDS.map(r=>{
+    const won = new Set(), lost = new Set();
+    (state.games[r.week] || []).forEach(g=>{
+      if(g.winner){ won.add(g[g.winner]); lost.add(g[g.winner === 'home' ? 'away' : 'home']); }
+    });
+    return {won, lost};
+  });
+}
+// March-Madness scoring: a pick scores if the team you chose to win that round really did.
+function scoreBracketFor(pid, res){
+  const b = buildBracket(state.seeds, state.bracketPicks[pid] || {});
+  let pts = 0, hits = 0, made = 0;
+  bracketGames(b).forEach(g=>{
+    if(!g.winner) return;
+    made++;
+    if(res[g.round].won.has(g.winner.team)){ pts += BRACKET_ROUNDS[g.round].pts; hits++; }
+  });
+  return {pts, hits, made, champion: b.sb.winner ? b.sb.winner.team : null};
+}
+
+async function setBracketPick(pid, slot, team){
+  if(!state.seeds || bracketLocked() || bracketPlayerLocked(pid)){ render(); return; }
+  const picks = state.bracketPicks[pid] || (state.bracketPicks[pid] = {});
+  const clearing = picks[slot] === team;
+  if(clearing) delete picks[slot]; else picks[slot] = team;
+  // Changing an earlier pick can make later ones impossible -- clear those too.
+  const b = buildBracket(state.seeds, picks);
+  const valid = new Set(bracketGames(b).filter(g=>g.winner).map(g=>g.slot));
+  const stale = Object.keys(picks).filter(k=> k !== '_locked' && !valid.has(k));
+  stale.forEach(k=>{ delete picks[k]; });
+  render();
+  state.pendingWrites++;
+  const writes = [storageSet('bracket-'+pid+'-'+slot, clearing ? null : team)]
+    .concat(stale.map(k=>storageSet('bracket-'+pid+'-'+k, null)));
+  const results = await Promise.all(writes);
+  state.pendingWrites--;
+  if(results.some(ok=>!ok)) flashBanner('Pick didn\'t save — check your connection and tap it again', true);
+}
+async function setBracketLock(pid, locked){
+  const picks = state.bracketPicks[pid] || (state.bracketPicks[pid] = {});
+  picks._locked = locked;
+  render();
+  state.pendingWrites++;
+  const ok = await storageSet('bracket-'+pid+'-_locked', locked);
+  state.pendingWrites--;
+  if(!ok) flashBanner('Lock didn\'t save — check your connection and try again', true);
+}
+
+async function loadBracketData(){
+  if(state.bracketLoading) return;
+  state.bracketLoading = true;
+  try{
+    await Promise.all([18,19,20,21,22].map(async w=>{
+      if(!state.games[w]) state.games[w] = await storageGet('games-week-'+w) || [];
+    }));
+    const [bp, meta] = await Promise.all([storageGet('bracket'), storageGet('bracketMeta')]);
+    if(state.pendingWrites === 0) state.bracketPicks = bp || {};
+    state.bracketMeta = meta || {};
+    await syncSeeds();
+    state.bracketLoaded = true;
+    state.seedsLoaded = true;
+  } finally {
+    state.bracketLoading = false;
+  }
+}
+async function openBracket(){
+  state.bracketOpen = true;
+  render();
+  await loadBracketData();
+  if(state.bracketOpen && state.tab === 'picks') render();
+}
+
+function wireWeekChips(main){
+  main.querySelectorAll('[data-pkweek]').forEach(el=>{
+    el.addEventListener('click', ()=>{
+      state.bracketOpen = false;
+      state.activeWeek = parseInt(el.dataset.pkweek);
+      loadWeek(state.activeWeek).then(()=>{
+        render();
+        syncWeekFromEspn(state.activeWeek).then(changed=>{ if(changed) render(); });
+      });
+    });
+  });
+  main.querySelectorAll('[data-pkbracket]').forEach(el=>{
+    el.addEventListener('click', ()=>{ openBracket(); });
+  });
+}
+
+function renderBracket(main){
+  const player = state.currentPlayerId;
+  let html = weekChipsHtml(null, 'pk', true);
+
+  if(!state.bracketLoaded){
+    main.innerHTML = html + '<div class="empty">Loading bracket…</div>';
+    syncWeekRowScroll(main, 'pkbracket');
+    wireWeekChips(main);
+    return;
+  }
+  if(!state.seeds){
+    main.innerHTML = html + '<div class="empty">Couldn\'t load the current playoff seeds from ESPN yet.<br><br><button class="btn" id="seedsRetry">Try again</button></div>';
+    syncWeekRowScroll(main, 'pkbracket');
+    wireWeekChips(main);
+    const rb = main.querySelector('#seedsRetry');
+    if(rb) rb.addEventListener('click', async ()=>{ rb.disabled = true; rb.textContent = 'Trying…'; await syncSeeds(); render(); });
+    return;
+  }
+
+  const locked = bracketLocked();
+  const myPicks = player ? (state.bracketPicks[player] || {}) : {};
+  const b = buildBracket(state.seeds, player ? myPicks : {});
+  const res = bracketResults();
+  const switchLocked = player ? bracketPlayerLocked(player) : false;
+  const canEdit = !!player && !locked && !switchLocked;
+
+  // who's done -- doubles as the "who are you" selector, like the weekly picks
+  const prog = state.players.map(p=>{
+    const pb = buildBracket(state.seeds, state.bracketPicks[p.id] || {});
+    return {id:p.id, name:p.name, n:bracketGames(pb).filter(g=>g.winner).length};
+  });
+  const done = prog.filter(p=>p.n === BRACKET_TOTAL).length;
+  html += '<div class="progressrow"><div class="progresshead">'+done+' of '+state.players.length+' brackets complete</div>'
+    + '<div class="whoprompt">Who are you picking as?</div><div class="progresschips">'
+    + prog.map(p=>{
+        const st = p.n === BRACKET_TOTAL ? 'done' : (p.n > 0 ? 'partial' : 'none');
+        return '<button class="progresschip '+st+(player === p.id ? ' active' : '')+'" data-whoami="'+p.id+'"><span class="pchipname">'+esc(p.name)+'</span><span class="pchipcount">'+p.n+'/'+BRACKET_TOTAL+'</span></button>';
+      }).join('')
+    + '</div></div>';
+
+  if(player && !locked){
+    html += '<div class="lockrow"><span class="locklabel">'+(switchLocked ? 'Picks locked' : 'Editing enabled')+'</span>'
+      + '<label class="switch"><input type="checkbox" id="bracketLockToggle" '+(switchLocked ? 'checked' : '')+'><span class="sliderctl"></span></label></div>';
+  }
+
+  // notes
+  const sd = state.seeds;
+  let seedNote;
+  if(sd.manual) seedNote = 'Seeds were set by the commissioner.';
+  else if(sd.frozen) seedNote = 'Final regular-season seeds are locked in.';
+  else seedNote = 'Matchups are projected from the current standings and update automatically as seeds change. If a team you picked moves out of a matchup, that pick is cleared.';
+  if(sd.approx && !sd.manual) seedNote += ' ESPN didn\'t provide official seeds, so these are ordered by record and may differ slightly from the real seeding.';
+  let lockNote;
+  if(locked) lockNote = 'Brackets are locked — the playoffs have started.';
+  else {
+    const t = bracketLockTime();
+    lockNote = t ? 'Brackets lock when the first Wild Card game kicks off ('+fmtKickoff(new Date(t).toISOString())+').' : 'Brackets lock when the first Wild Card game kicks off.';
+  }
+  html += '<div class="bnote">'+esc(seedNote)+'<br>'+esc(lockNote)+' Pick a winner in every game; later rounds fill in from your own picks. Points: Wild Card 1 · Divisional 2 · Conf. Champ. 4 · Super Bowl 8 (max '+BRACKET_MAX_POINTS+').</div>';
+
+  if(player && !locked){
+    const stored = Object.keys(myPicks).filter(k=> k !== '_locked' && myPicks[k]);
+    const valid = new Set(bracketGames(b).filter(g=>g.winner).map(g=>g.slot));
+    const cleared = stored.filter(k=>!valid.has(k)).length;
+    if(cleared > 0) html += '<div class="bnote warn">'+cleared+' of your pick'+(cleared===1?' was':'s were')+' cleared because the matchups changed — pick again where you see an empty game.</div>';
+  }
+  if(!player) html += '<div class="bnote">Tap your name above to start filling out your bracket.</div>';
+
+  const side = (g, t)=>{
+    if(!t) return '<div class="bteam tbd">TBD</div>';
+    const logo = teamLogoUrl(t.team);
+    let cls = 'bteam';
+    if(g.winner && g.winner.team === t.team){
+      cls += ' picked';
+      const r = res[g.round];
+      if(r.won.has(t.team)) cls += ' ok'; else if(r.lost.has(t.team)) cls += ' miss';
+    }
+    if(!canEdit) cls += ' disabled';
+    return '<button class="'+cls+'" data-bpick="'+g.slot+'|'+esc(t.team)+'" '+(canEdit ? '' : 'disabled')+'>'
+      + (logo ? '<img src="'+logo+'" alt="" loading="lazy">' : '')
+      + '<span class="bseed">'+(g.round === 3 ? esc(t.conf.toUpperCase()) : t.seed)+'</span>'
+      + '<span class="bname">'+esc(t.team)+'</span></button>';
+  };
+
+  BRACKET_ROUNDS.forEach((rd, r)=>{
+    html += '<div class="bround"><div class="rndhead"><span class="rndname">'+rd.name+'</span><span class="rndpts">'+rd.pts+' pt'+(rd.pts === 1 ? '' : 's')+(r < 3 ? ' each' : '')+'</span></div>';
+    if(r < 3){
+      ['afc','nfc'].forEach(cf=>{
+        const list = r === 0 ? b[cf].wc : (r === 1 ? b[cf].div : [b[cf].cc]);
+        html += '<div class="confhead">'+cf.toUpperCase()+'</div>';
+        list.forEach(g=>{ html += '<div class="bgame">'+side(g, g.a)+side(g, g.b)+'</div>'; });
+      });
+    } else {
+      html += '<div class="bgame">'+side(b.sb, b.sb.a)+side(b.sb, b.sb.b)+'</div>';
+    }
+    html += '</div>';
+  });
+
+  // playoff standings -- separate from the weekly record
+  const rows = state.players.map(p=>Object.assign({name:p.name}, scoreBracketFor(p.id, res)))
+    .sort((x,y)=> y.pts-x.pts || y.hits-x.hits || x.name.localeCompare(y.name));
+  html += '<div class="bround"><div class="rndhead"><span class="rndname">Playoff standings</span><span class="rndpts">Separate from weekly</span></div>'
+    + '<table class="standings"><thead><tr><th class="rank">#</th><th>Player</th><th>Champion</th><th class="rec">Pts</th></tr></thead><tbody>'
+    + rows.map((r,i)=>'<tr><td class="rank">'+(i+1)+'</td><td class="pname">'+esc(r.name)+'</td><td class="pct" style="text-align:left;">'
+        + (locked ? esc(r.champion || '—') : '—')+'</td><td class="rec">'+r.pts+'</td></tr>').join('')
+    + '</tbody></table>'
+    + '<div class="hint" style="margin-top:12px;">Champion picks stay hidden until the bracket locks. These points never touch the weekly standings.</div></div>';
+
+  main.innerHTML = html;
+  syncWeekRowScroll(main, 'pkbracket');
+  wireWeekChips(main);
+
+  main.querySelectorAll('[data-whoami]').forEach(el=>{
+    el.addEventListener('click', ()=>{
+      const id = el.dataset.whoami;
+      state.currentPlayerId = (state.currentPlayerId === id) ? null : id;
+      render();
+    });
+  });
+  const bl = main.querySelector('#bracketLockToggle');
+  if(bl) bl.addEventListener('change', e=>{ setBracketLock(player, e.target.checked); });
+  main.querySelectorAll('[data-bpick]').forEach(el=>{
+    el.addEventListener('click', ()=>{
+      const i = el.dataset.bpick.indexOf('|');
+      if(!state.currentPlayerId) return;
+      setBracketPick(state.currentPlayerId, el.dataset.bpick.slice(0, i), el.dataset.bpick.slice(i+1));
+    });
+  });
+}
+
+// Pulls the real playoff matchups in as soon as ESPN has them, so brackets can be locked
+// and scored without anyone pressing a button. Safe to call often.
+let lastPlayoffPullAt = 0;
+async function autoPullPlayoffWeeks(){
+  if(!state.games[18]) state.games[18] = await storageGet('games-week-18') || [];
+  if(!regularSeasonOver()) return false;
+  if(Date.now() - lastPlayoffPullAt < 10*60*1000) return false;
+  lastPlayoffPullAt = Date.now();
+  let any = false;
+  for(const w of [19,20,21,22]){
+    if(!state.games[w]) state.games[w] = await storageGet('games-week-'+w) || [];
+    if(state.games[w].length) continue;
+    if(w > 19){
+      const prev = state.games[w-1] || [];
+      if(!prev.length || !prev.every(g=>g.winner)) break;
+    }
+    const ok = await pullPlayoffMatchups(w, true);
+    if(!ok) break;
+    any = true;
+  }
+  return any;
+}
+
 function render(){
   const main = document.getElementById('main');
   document.querySelectorAll('.tab').forEach(t=>t.classList.toggle('active', t.dataset.tab===state.tab));
   if(!state.loaded){ main.innerHTML = '<div class="empty">Loading…</div>'; return; }
-  if(state.tab==='picks') renderPicks(main);
+  if(state.tab==='picks') (state.bracketOpen ? renderBracket(main) : renderPicks(main));
   else if(state.tab==='standings') renderStandings(main);
   else if(!state.adminUnlocked) renderAdminGate(main);
   else renderAdmin(main);
@@ -943,10 +1394,12 @@ function weekLabel(week){
   return POSTSEASON_LABELS[week] || ('Week '+week);
 }
 
-function weekChipsHtml(activeWeek, prefix){
+function weekChipsHtml(activeWeek, prefix, bracketActive){
   return '<div class="weekrow">' + state.weeks.map(w=>
     '<button class="weekchip '+(w===activeWeek?'active':'')+'" data-'+prefix+'week="'+w+'">'+weekLabel(w)+'</button>'
-  ).join('') + '</div>';
+  ).join('')
+  + (prefix==='pk' ? '<button class="weekchip bracketchip '+(bracketActive?'active':'')+'" data-pkbracket="1">🏆 Playoff bracket</button>' : '')
+  + '</div>';
 }
 
 function renderPicks(main){
@@ -1056,15 +1509,7 @@ function renderPicks(main){
   if(lockToggle){
     lockToggle.addEventListener('change', e=>{ setLock(week, player, e.target.checked); });
   }
-  main.querySelectorAll('[data-pkweek]').forEach(el=>{
-    el.addEventListener('click', ()=>{
-      state.activeWeek = parseInt(el.dataset.pkweek);
-      loadWeek(state.activeWeek).then(()=>{
-        render();
-        syncWeekFromEspn(state.activeWeek).then(changed=>{ if(changed) render(); });
-      });
-    });
-  });
+  wireWeekChips(main);
   main.querySelectorAll('[data-whoami]').forEach(el=>{
     el.addEventListener('click', ()=>{
       const id = el.dataset.whoami;
@@ -1188,6 +1633,7 @@ function renderAdmin(main){
   html += '<div class="btn-row"><button class="btn ghost" id="backupBtn">Download backup</button><button class="btn ghost" id="lockAdmin">Lock admin</button></div>';
   html += '</section>';
 
+  html += bracketAdminHtml();
   html += '<section class="admin-block"><h2>Players</h2>';
   html += '<div id="playersList">';
   state.players.forEach((p,i)=>{
@@ -1233,6 +1679,7 @@ function renderAdmin(main){
   main.innerHTML = html;
   syncWeekRowScroll(main, 'ad'+week);
 
+  wireBracketAdmin(main);
   main.querySelector('#backupBtn').addEventListener('click', downloadBackup);
   main.querySelector('#lockAdmin').addEventListener('click', ()=>{ state.adminUnlocked = false; render(); });
 
@@ -1324,6 +1771,53 @@ function renderAdmin(main){
       const s = document.getElementById('gamesSaved'); if(s){ s.style.display='inline'; setTimeout(()=>s.style.display='none', 1500); }
     });
   }
+}
+
+function bracketAdminHtml(){
+  let h = '<section class="admin-block"><h2>Playoff bracket</h2>';
+  if(!state.bracketLoaded){
+    h += '<div class="hint">Seeds are pulled from ESPN automatically each week and frozen once the regular season ends.</div>'
+      + '<div class="btn-row"><button class="btn ghost" id="bracketAdminLoad">Load bracket seeds</button></div></section>';
+    return h;
+  }
+  const s = state.seeds;
+  const status = !s ? 'No seeds yet.' : (s.manual ? 'Set by hand (frozen).' : (s.frozen ? 'Auto — final and frozen.' : 'Auto — updates weekly from ESPN.')) + (s && s.approx && !s.manual ? ' (Ordered by record; ESPN gave no official seeds.)' : '');
+  h += '<div class="hint">'+esc(status)+' Enter one team nickname per line, seed 1 first (e.g. Chiefs). Saving freezes the seeds until you tap "Back to automatic".</div>';
+  ['afc','nfc'].forEach(cf=>{
+    h += '<div class="confhead" style="margin:6px 0;">'+cf.toUpperCase()+' seeds 1–7</div>'
+      + '<textarea id="seeds-'+cf+'" rows="7" style="width:100%;box-sizing:border-box;font-size:16px;">'+esc(((s && s[cf]) || []).join('\n'))+'</textarea>';
+  });
+  h += '<div class="btn-row"><button class="btn" id="seedsSave">Save &amp; freeze</button>'
+    + '<button class="btn ghost" id="seedsAuto">Back to automatic</button>'
+    + '<span class="saved-msg" id="seedsMsg" style="display:none;"></span></div></section>';
+  return h;
+}
+function wireBracketAdmin(main){
+  const ld = main.querySelector('#bracketAdminLoad');
+  if(ld) ld.addEventListener('click', async ()=>{ ld.disabled = true; ld.textContent = 'Loading…'; await loadBracketData(); render(); });
+  const sv = main.querySelector('#seedsSave');
+  if(!sv) return;
+  const say = t=>{ const m = main.querySelector('#seedsMsg'); if(m){ m.textContent = t; m.style.display = 'inline'; setTimeout(()=>{ m.style.display = 'none'; }, 2500); } };
+  sv.addEventListener('click', async ()=>{
+    const out = {};
+    for(const cf of ['afc','nfc']){
+      const raw = main.querySelector('#seeds-'+cf).value.split('\n').map(x=>x.trim()).filter(Boolean);
+      const names = raw.map(x=>{ const k = Object.keys(TEAM_ABBR).find(t=>t.toLowerCase() === x.toLowerCase() || x.toLowerCase().endsWith(' '+t.toLowerCase())); return k || null; });
+      if(names.length !== 7 || names.some(n=>!n) || new Set(names).size !== 7){
+        flashBanner(cf.toUpperCase()+' needs 7 different valid team names (e.g. Chiefs)', true); return;
+      }
+      out[cf] = names;
+    }
+    const next = {afc:out.afc, nfc:out.nfc, frozen:true, manual:true, approx:false, updated:Date.now()};
+    const ok = await storageSet('bracketSeeds', next);
+    if(ok){ state.seeds = next; render(); } else flashBanner('Seeds didn\'t save — check your connection', true);
+  });
+  main.querySelector('#seedsAuto').addEventListener('click', async ()=>{
+    await storageSet('bracketSeeds', null);
+    state.seeds = null;
+    await syncSeeds(true);
+    render();
+  });
 }
 
 function toLocalInputValue(iso){
@@ -1429,6 +1923,15 @@ async function refreshFromServer(){
       });
       state.weeks.forEach(w=>{ if(!fresh[w]) fresh[w] = {}; });
       state.picks = fresh;
+    }
+    if(state.bracketLoaded){
+      const [bp, bm, bs] = await Promise.all([storageGet('bracket'), storageGet('bracketMeta'), storageGet('bracketSeeds')]);
+      if(state.pendingWrites === 0){
+        state.bracketPicks = bp || {};
+        state.bracketMeta = bm || {};
+        const ns = normalizeSeeds(bs);
+        if(ns) state.seeds = ns;
+      }
     }
   }finally{
     state.refreshing = false;
