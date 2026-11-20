@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
 <meta charset="UTF-8">
-<meta name="app-version" content="20261120-085733">
+<meta name="app-version" content="20261120-090431">
 <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0">
 <title>Sip & Linds Pick'em</title>
 <link rel="preconnect" href="https://fonts.googleapis.com">
@@ -82,10 +82,10 @@
   .bracketchip.active{background:var(--accent);color:#fff;border-color:var(--accent);}
   .bnote{font-size:12px;color:var(--text-dim);line-height:1.5;margin:0 0 14px 0;}
   .bnote.warn{color:var(--gold);}
-  .bround{margin:0 0 22px 0;}
-  .rndhead{display:flex;justify-content:space-between;align-items:baseline;border-bottom:2px solid var(--accent);padding-bottom:6px;margin-bottom:10px;}
-  .rndname{font-family:var(--f-condensed);font-size:18px;font-weight:700;letter-spacing:0.04em;text-transform:uppercase;color:var(--text);}
-  .rndpts{font-family:var(--f-condensed);font-size:12px;font-weight:600;letter-spacing:0.04em;text-transform:uppercase;color:var(--gold);}
+  .bround{margin:0 0 34px 0;}
+  .rndhead{display:flex;justify-content:space-between;align-items:center;background:var(--accent);border-bottom:4px solid var(--gold);border-radius:6px 6px 0 0;padding:14px 14px;margin:0 0 12px 0;clip-path:polygon(0 0,100% 0,calc(100% - 14px) 100%,0 100%);}
+  .rndname{font-family:var(--f-condensed);font-size:24px;font-weight:800;letter-spacing:0.06em;text-transform:uppercase;color:#fff;}
+  .rndpts{font-family:var(--f-condensed);font-size:13px;font-weight:700;letter-spacing:0.04em;text-transform:uppercase;color:#fff;background:rgba(0,0,0,0.28);padding:4px 10px;border-radius:12px;margin-right:12px;white-space:nowrap;}
   .confhead{font-family:var(--f-condensed);font-size:12px;font-weight:600;letter-spacing:0.08em;color:var(--text-dim);margin:10px 0 6px 0;}
   .bgame{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-bottom:8px;}
   .bteam{display:flex;align-items:center;gap:7px;min-width:0;padding:10px 8px;border:1px solid var(--border);border-radius:6px;background:var(--surface);color:var(--text);font-family:var(--f-condensed);font-size:15px;font-weight:600;cursor:pointer;text-align:left;}
