@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
 <meta charset="UTF-8">
-<meta name="app-version" content="20261120-092705">
+<meta name="app-version" content="20261129-185331">
 <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0">
 <title>Sip & Linds Pick'em</title>
 <link rel="preconnect" href="https://fonts.googleapis.com">
@@ -661,8 +661,12 @@ function liveOf(g){
   return (l && Date.now() - l.at < 5*60*1000) ? l : null;
 }
 
-async function syncWeekFromEspn(week){
-  const data = await fetchEspnScoreboard(week);
+let AUDIT = null;   // set only while the Admin "check season" tool runs, to collect what changed
+function fmtAuditTime(iso){
+  return new Date(iso).toLocaleString('en-US', {weekday:'short', month:'short', day:'numeric', hour:'numeric', minute:'2-digit'});
+}
+async function syncWeekFromEspn(week, preData){
+  const data = preData || await fetchEspnScoreboard(week);
   if(!data || !data.events) return false;
   const games = state.games[week] || [];
   let changed = false;
@@ -674,7 +678,24 @@ async function syncWeekFromEspn(week){
     const away = comp.competitors.find(c=>c.homeAway==='away');
     if(!home || !away) return;
     const g = games.find(g=> g.home===home.team.shortDisplayName && g.away===away.team.shortDisplayName);
-    if(!g) return;
+    if(!g){
+      if(AUDIT) AUDIT.unmatched.push(weekLabel(week)+': ESPN has '+away.team.shortDisplayName+' @ '+home.team.shortDisplayName+' — not in your schedule');
+      return;
+    }
+    const gname = weekLabel(week)+' '+g.away+' @ '+g.home;
+    if(AUDIT) AUDIT.seen.add(g.id);
+
+    // Kickoff time -- ESPN is the source of truth, so flex-scheduled and moved games
+    // correct themselves (picks lock at kickoff, so this matters).
+    if(ev.date){
+      const nt = new Date(ev.date).getTime(), ot = new Date(g.kickoff).getTime();
+      if(!isNaN(nt) && (isNaN(ot) || Math.abs(nt-ot) > 60000)){
+        if(AUDIT) AUDIT.log.push(gname+': kickoff '+(isNaN(ot) ? '(none)' : fmtAuditTime(g.kickoff))+' → '+fmtAuditTime(new Date(nt).toISOString()));
+        g.kickoff = new Date(nt).toISOString();
+        if(g.tbd) g.tbd = false;
+        changed = true;
+      }
+    }
 
     const homeRec = home.records && home.records.find(r=>r.name==='overall');
     const awayRec = away.records && away.records.find(r=>r.name==='overall');
@@ -703,17 +724,26 @@ async function syncWeekFromEspn(week){
       const awayScore = parseInt(away.score, 10);
       if(!isNaN(homeScore) && !isNaN(awayScore)){
         if(!g.score || g.score.home!==homeScore || g.score.away!==awayScore){
+          if(AUDIT) AUDIT.log.push(gname+': final score '+(g.score ? g.score.away+'-'+g.score.home+' → ' : '')+awayScore+'-'+homeScore);
           g.score = {home:homeScore, away:awayScore};
           changed = true;
         }
         if(homeScore !== awayScore){
           const winnerSide = homeScore>awayScore ? 'home' : 'away';
           if(g.winner !== winnerSide){
+            if(AUDIT) AUDIT.log.push(gname+': winner '+(g.winner ? g[g.winner]+' → ' : '')+g[winnerSide]);
             g.winner = winnerSide;
             changed = true;
           }
         }
       }
+    }
+
+    // A game ESPN still lists as not started can't have a result -- clear a wrongly graded one.
+    if(AUDIT && status && status.state === 'pre' && (g.winner || g.score)){
+      AUDIT.log.push(gname+': result cleared (ESPN shows it hasn\'t been played yet)');
+      g.winner = null; delete g.score;
+      changed = true;
     }
 
     if(status && status.state === 'in'){
@@ -1657,6 +1687,7 @@ function renderAdmin(main){
   html += '<div class="btn-row"><button class="btn ghost" id="backupBtn">Download backup</button><button class="btn ghost" id="lockAdmin">Lock admin</button></div>';
   html += '</section>';
 
+  html += auditAdminHtml();
   html += bracketAdminHtml();
   html += '<section class="admin-block"><h2>Players</h2>';
   html += '<div id="playersList">';
@@ -1703,6 +1734,7 @@ function renderAdmin(main){
   main.innerHTML = html;
   syncWeekRowScroll(main, 'ad'+week);
 
+  wireAuditAdmin(main);
   wireBracketAdmin(main);
   main.querySelector('#backupBtn').addEventListener('click', downloadBackup);
   main.querySelector('#lockAdmin').addEventListener('click', ()=>{ state.adminUnlocked = false; render(); });
@@ -1795,6 +1827,52 @@ function renderAdmin(main){
       const s = document.getElementById('gamesSaved'); if(s){ s.style.display='inline'; setTimeout(()=>s.style.display='none', 1500); }
     });
   }
+}
+
+// Admin tool: walks every week against ESPN and corrects kickoff times, final scores and
+// winners (standings are computed from winners, so the season totals follow automatically).
+async function auditSeason(){
+  AUDIT = {log:[], seen:new Set(), unmatched:[], missing:[], failed:[], weeks:0};
+  const A = AUDIT;
+  try{
+    for(const w of state.weeks){
+      if(!state.games[w]) state.games[w] = await storageGet('games-week-'+w) || [];
+      const data = await fetchEspnScoreboard(w);
+      if(!data || !data.events){ if(w <= 18) A.failed.push(w); continue; }
+      A.weeks++;
+      await syncWeekFromEspn(w, data);
+      if(data.events.length){
+        (state.games[w] || []).forEach(g=>{
+          if(!A.seen.has(g.id) && g.away && g.home) A.missing.push(weekLabel(w)+': '+g.away+' @ '+g.home+' — not found on ESPN');
+        });
+      }
+    }
+  } finally {
+    AUDIT = null;
+  }
+  state.auditResult = {log:A.log, unmatched:A.unmatched, missing:A.missing, failed:A.failed, weeks:A.weeks, at:Date.now()};
+}
+function auditAdminHtml(){
+  let h = '<section class="admin-block"><h2>Check game times &amp; scores</h2>'
+    + '<div class="hint">Compares every game in the season against ESPN and fixes kickoff times, final scores and winners. Season standings update automatically from the corrected results.</div>'
+    + '<div class="btn-row"><button class="btn" id="auditBtn">Check whole season now</button></div>';
+  const r = state.auditResult;
+  if(r){
+    h += '<div class="hint" style="margin-top:10px;"><b>'+(r.log.length ? r.log.length+' correction'+(r.log.length===1?'':'s')+' made' : 'Everything already matches ESPN')+'</b> · checked '+r.weeks+' week'+(r.weeks===1?'':'s')+'.</div>';
+    if(r.failed.length) h += '<div class="hint" style="color:var(--gold);">Couldn\'t reach ESPN for: '+r.failed.map(weekLabel).join(', ')+'. Try again in a minute.</div>';
+    const list = r.log.concat(r.unmatched, r.missing);
+    if(list.length) h += '<div class="hint" style="line-height:1.7;">'+list.map(esc).join('<br>')+'</div>';
+  }
+  return h + '</section>';
+}
+function wireAuditAdmin(main){
+  const b = main.querySelector('#auditBtn');
+  if(!b) return;
+  b.addEventListener('click', async ()=>{
+    b.disabled = true; b.textContent = 'Checking… (about a minute)';
+    try{ await auditSeason(); }catch(e){ flashBanner('Check failed — try again', true); }
+    render();
+  });
 }
 
 function bracketAdminHtml(){
