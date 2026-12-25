@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
 <meta charset="UTF-8">
-<meta name="app-version" content="20261224-214212">
+<meta name="app-version" content="20261224-214932">
 <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0">
 <title>Sip & Linds Pick'em</title>
 <link rel="preconnect" href="https://fonts.googleapis.com">
@@ -1892,8 +1892,8 @@ async function reconcileWeekSchedule(week, data){
   }
   for(const x of left().slice()){
     // Only trust ESPN enough to delete picked games when it returned a full slate.
-    if(picked.has(x.id) && evs.length < 10){
-      if(AUDIT) AUDIT.missing.push(nm+': '+x.away+' @ '+x.home+' isn\'t on ESPN but has picks, and ESPN only returned '+evs.length+' games, so it was left alone');
+    if(picked.has(x.id) && evs.length < 5){
+      if(AUDIT) AUDIT.missing.push(nm+': '+x.away+' @ '+x.home+' isn\'t on ESPN but has picks, and ESPN only returned '+evs.length+' game'+(evs.length===1?'':'s')+', so it was left alone');
       continue;
     }
     games.splice(games.indexOf(x), 1);
@@ -1913,7 +1913,7 @@ async function reconcileWeekSchedule(week, data){
 // Admin tool: walks every week against ESPN and corrects kickoff times, final scores and
 // winners (standings are computed from winners, so the season totals follow automatically).
 async function auditSeason(){
-  AUDIT = {log:[], seen:new Set(), unmatched:[], missing:[], failed:[], weeks:0};
+  AUDIT = {counts:[], log:[], seen:new Set(), unmatched:[], missing:[], failed:[], weeks:0};
   const A = AUDIT;
   try{
     for(const w of state.weeks){
@@ -1921,7 +1921,7 @@ async function auditSeason(){
       const data = await fetchEspnScoreboard(w);
       if(!data || !data.events){ if(w <= 18) A.failed.push(w); continue; }
       A.weeks++;
-      if(w <= 18) await reconcileWeekSchedule(w, data);
+      if(w <= 18){ A.counts.push(w+': '+(data.events||[]).length); await reconcileWeekSchedule(w, data); }
       await syncWeekFromEspn(w, data);
       if(data.events.length){
         (state.games[w] || []).forEach(g=>{
@@ -1932,7 +1932,7 @@ async function auditSeason(){
   } finally {
     AUDIT = null;
   }
-  state.auditResult = {log:A.log, unmatched:A.unmatched, missing:A.missing, failed:A.failed, weeks:A.weeks, at:Date.now()};
+  state.auditResult = {counts:A.counts, log:A.log, unmatched:A.unmatched, missing:A.missing, failed:A.failed, weeks:A.weeks, at:Date.now()};
 }
 function auditAdminHtml(){
   let h = '<section class="admin-block"><h2>Check game times &amp; scores</h2>'
@@ -1941,6 +1941,7 @@ function auditAdminHtml(){
   const r = state.auditResult;
   if(r){
     h += '<div class="hint" style="margin-top:10px;"><b>'+(r.log.length ? r.log.length+' correction'+(r.log.length===1?'':'s')+' made' : 'Everything already matches ESPN')+'</b> · checked '+r.weeks+' week'+(r.weeks===1?'':'s')+'.</div>';
+    if(r.counts && r.counts.length) h += '<div class="hint">Games ESPN lists per week — '+esc(r.counts.join(' · '))+'</div>';
     if(r.failed.length) h += '<div class="hint" style="color:var(--gold);">Couldn\'t reach ESPN for: '+r.failed.map(weekLabel).join(', ')+'. Try again in a minute.</div>';
     const list = r.log.concat(r.unmatched, r.missing);
     if(list.length) h += '<div class="hint" style="line-height:1.7;">'+list.map(esc).join('<br>')+'</div>';
