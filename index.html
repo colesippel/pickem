@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
 <meta charset="UTF-8">
-<meta name="app-version" content="20261224-213636">
+<meta name="app-version" content="20261224-214212">
 <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0">
 <title>Sip & Linds Pick'em</title>
 <link rel="preconnect" href="https://fonts.googleapis.com">
@@ -1869,7 +1869,8 @@ async function reconcileWeekSchedule(week, data){
 
   const matched = new Set(), todo = [];
   evs.forEach(e=>{
-    const g = games.find(x=> !matched.has(x) && x.home === e.home && x.away === e.away);
+    const cands = games.filter(x=> !matched.has(x) && x.home === e.home && x.away === e.away);
+    const g = cands.find(x=>picked.has(x.id)) || cands[0];   // with duplicates, keep the copy people picked on
     if(g) matched.add(g); else todo.push(e);
   });
   let changed = false;
@@ -1890,13 +1891,20 @@ async function reconcileWeekSchedule(week, data){
     changed = true;
   }
   for(const x of left().slice()){
-    if(picked.has(x.id)){
-      if(AUDIT) AUDIT.missing.push(nm+': '+x.away+' @ '+x.home+' isn\'t on ESPN but has picks, so it was left alone — delete it in Admin once you\'re sure');
-    } else {
-      games.splice(games.indexOf(x), 1);
-      if(AUDIT) AUDIT.log.push(nm+': removed '+x.away+' @ '+x.home+' (not on ESPN)');
-      changed = true;
+    // Only trust ESPN enough to delete picked games when it returned a full slate.
+    if(picked.has(x.id) && evs.length < 10){
+      if(AUDIT) AUDIT.missing.push(nm+': '+x.away+' @ '+x.home+' isn\'t on ESPN but has picks, and ESPN only returned '+evs.length+' games, so it was left alone');
+      continue;
     }
+    games.splice(games.indexOf(x), 1);
+    if(picked.has(x.id)){
+      for(const pid of Object.keys(pickRecs)){
+        if(pickRecs[pid] && pickRecs[pid][x.id]) await storageSet('picks-week-'+week+'-'+pid+'-'+x.id, null);
+        if(state.picks[week] && state.picks[week][pid]) delete state.picks[week][pid][x.id];
+      }
+    }
+    if(AUDIT) AUDIT.log.push(nm+': removed '+x.away+' @ '+x.home+' (not on ESPN'+(picked.has(x.id) ? ', its picks were deleted too' : '')+')');
+    changed = true;
   }
   if(changed){ state.games[week] = games; await storageSet('games-week-'+week, games); }
   return changed;
