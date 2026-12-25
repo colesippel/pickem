@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
 <meta charset="UTF-8">
-<meta name="app-version" content="20261129-185331">
+<meta name="app-version" content="20261224-213636">
 <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0">
 <title>Sip & Linds Pick'em</title>
 <link rel="preconnect" href="https://fonts.googleapis.com">
@@ -704,10 +704,30 @@ async function syncWeekFromEspn(week, preData){
       changed = true;
     }
 
-    const oddsEntry = comp.odds && comp.odds[0];
+    const oddsList = comp.odds || [];
+    const oddsEntry = oddsList.find(o=>o && (o.pointSpread || o.details)) || oddsList[0];
     const ps = oddsEntry && oddsEntry.pointSpread;
-    const homeLine = ps && ps.home && ps.home.close && ps.home.close.line;
-    const awayLine = ps && ps.away && ps.away.close && ps.away.close.line;
+    const pick1 = side => ps && ps[side] && (ps[side].close || ps[side].current || ps[side].open) && ((ps[side].close && ps[side].close.line) || (ps[side].current && ps[side].current.line) || (ps[side].open && ps[side].open.line));
+    let homeLine = pick1('home');
+    let awayLine = pick1('away');
+    if(!(homeLine && awayLine) && oddsEntry && oddsEntry.details){
+      // Fallback: ESPN's text line, e.g. "KC -3.5" or "EVEN"
+      const det = String(oddsEntry.details).trim();
+      const m = det.match(/^([A-Z]{2,4})\s+([+-]?\d+(?:\.\d+)?)$/);
+      if(m){
+        const n = Math.abs(parseFloat(m[2]));
+        const fav = m[1];
+        const isHome = fav === (home.team.abbreviation || '');
+        const isAway = fav === (away.team.abbreviation || '');
+        if(isHome || isAway){
+          const fa = '-'+n, dog = '+'+n;
+          homeLine = isHome ? fa : dog;
+          awayLine = isHome ? dog : fa;
+        }
+      } else if(/^(even|pk|pick)/i.test(det)){
+        homeLine = 'PK'; awayLine = 'PK';
+      }
+    }
     if(homeLine && awayLine && (!g.spread || g.spread.home!==homeLine || g.spread.away!==awayLine)){
       g.spread = {home:homeLine, away:awayLine};
       changed = true;
@@ -1829,6 +1849,59 @@ function renderAdmin(main){
   }
 }
 
+// Makes one week's schedule match ESPN's: fixes wrong matchups and adds missing games.
+// A game that anyone has already picked is never rewritten (picks are stored as home/away
+// sides, so changing the teams would silently flip them) -- it's left alone and reported.
+async function reconcileWeekSchedule(week, data){
+  const games = state.games[week] || (state.games[week] = []);
+  const evs = [];
+  (data.events || []).forEach(ev=>{
+    const comp = ev.competitions && ev.competitions[0];
+    if(!comp) return;
+    const h = comp.competitors.find(x=>x.homeAway==='home');
+    const a = comp.competitors.find(x=>x.homeAway==='away');
+    if(h && a) evs.push({ev, home:h.team.shortDisplayName, away:a.team.shortDisplayName});
+  });
+  if(!evs.length) return false;
+  const pickRecs = (await storageGet('picks-week-'+week)) || state.picks[week] || {};
+  const picked = new Set();
+  Object.keys(pickRecs).forEach(pid=>{ Object.keys(pickRecs[pid] || {}).forEach(k=>{ if(k !== '_locked' && pickRecs[pid][k]) picked.add(k); }); });
+
+  const matched = new Set(), todo = [];
+  evs.forEach(e=>{
+    const g = games.find(x=> !matched.has(x) && x.home === e.home && x.away === e.away);
+    if(g) matched.add(g); else todo.push(e);
+  });
+  let changed = false;
+  const left = ()=> games.filter(x=>!matched.has(x));
+  const nm = weekLabel(week);
+  for(const e of todo){
+    const reuse = left().find(x=> !picked.has(x.id) && (x.home===e.home || x.away===e.away || x.home===e.away || x.away===e.home));
+    if(reuse){
+      if(AUDIT) AUDIT.log.push(nm+': '+reuse.away+' @ '+reuse.home+' corrected to '+e.away+' @ '+e.home);
+      reuse.away = e.away; reuse.home = e.home; reuse.kickoff = e.ev.date;
+      reuse.winner = null; delete reuse.score; delete reuse.spread; delete reuse.total; delete reuse.records; reuse.tbd = false;
+      matched.add(reuse);
+    } else {
+      const ng = {id:'w'+week+'g'+Date.now()+Math.floor(Math.random()*1000), away:e.away, home:e.home, kickoff:e.ev.date, winner:null, tbd:false};
+      games.push(ng); matched.add(ng);
+      if(AUDIT) AUDIT.log.push(nm+': added '+e.away+' @ '+e.home);
+    }
+    changed = true;
+  }
+  for(const x of left().slice()){
+    if(picked.has(x.id)){
+      if(AUDIT) AUDIT.missing.push(nm+': '+x.away+' @ '+x.home+' isn\'t on ESPN but has picks, so it was left alone — delete it in Admin once you\'re sure');
+    } else {
+      games.splice(games.indexOf(x), 1);
+      if(AUDIT) AUDIT.log.push(nm+': removed '+x.away+' @ '+x.home+' (not on ESPN)');
+      changed = true;
+    }
+  }
+  if(changed){ state.games[week] = games; await storageSet('games-week-'+week, games); }
+  return changed;
+}
+
 // Admin tool: walks every week against ESPN and corrects kickoff times, final scores and
 // winners (standings are computed from winners, so the season totals follow automatically).
 async function auditSeason(){
@@ -1840,10 +1913,11 @@ async function auditSeason(){
       const data = await fetchEspnScoreboard(w);
       if(!data || !data.events){ if(w <= 18) A.failed.push(w); continue; }
       A.weeks++;
+      if(w <= 18) await reconcileWeekSchedule(w, data);
       await syncWeekFromEspn(w, data);
       if(data.events.length){
         (state.games[w] || []).forEach(g=>{
-          if(!A.seen.has(g.id) && g.away && g.home) A.missing.push(weekLabel(w)+': '+g.away+' @ '+g.home+' — not found on ESPN');
+          if(!A.seen.has(g.id) && g.away && g.home && !A.missing.some(s=>s.indexOf(g.away+' @ '+g.home) >= 0)) A.missing.push(weekLabel(w)+': '+g.away+' @ '+g.home+' — not found on ESPN');
         });
       }
     }
